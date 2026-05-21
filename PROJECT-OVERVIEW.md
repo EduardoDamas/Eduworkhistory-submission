@@ -99,15 +99,14 @@ For development, stop the `app` + `worker` containers and run `npm run dev` / `n
 
 ## 4. The worker — what does it actually do?
 
-`src/worker.ts` subscribes to three BullMQ queues backed by Redis:
+`src/worker.ts` subscribes to two BullMQ queues backed by Redis:
 
 | Queue | Purpose |
 |-------|---------|
 | **`inbound-events`** | Processes incoming webhooks (`POST /webhooks/whatsapp`, `/twilio/whatsapp`, `/ifood`, `/99food`) asynchronously. For WhatsApp it also runs the conversation/order flow (greeting → name → address → menu → order). |
-| **`legacy-export`** | Exports `ORDER_ACCEPTED` orders to the tenant's legacy comanda system (Firebird/MSSQL) with retry/backoff. |
 | **`default`** | Generic background jobs. |
 
-**API enqueues, worker executes** — that's why both need Postgres and Redis.
+**API enqueues, worker executes** — that's why both need Postgres and Redis. There is no outbound worker that calls the tenant's comanda system; the local app pulls orders from the API on its own schedule.
 
 ---
 
@@ -156,53 +155,51 @@ Each handler is idempotent on `(tenant_id, source, external_event_id)` — dupli
 |--------|------|---------|
 | `GET` | `/orders/pending-confirmation` | Operator queue of `PENDING_CONFIRMATION` orders. |
 | `PATCH` | `/orders/:id/confirm` | Move to `ORDER_RECEIVED` or `ORDER_ACCEPTED`. |
-| `PATCH` | `/orders/:id/accept` | Accept an order (triggers legacy export). |
+| `PATCH` | `/orders/:id/accept` | Accept an order (flags it ready to be pulled by the comanda app). |
 
-### `/comanda/*` — JSON integration for the legacy comanda system
+### `/comanda/*` — JSON sync API for the local comanda system
 
-The comanda app polls these endpoints to pull pending orders and push status updates back. **All tenant-scoped.**
+The API **never** connects to the tenant's Firebird DB (it isn't reachable). Instead, integration is two-way JSON:
+
+- **Orders flow API → local app**: the local app polls `/comanda/orders/pending`, reads details from `/comanda/orders/:id`, and reports status changes back via `PATCH /comanda/orders/:id/status`.
+- **Catalog flows local app → API**: the local app pushes categories and products via `POST /comanda/sync/{categories,products}`. The API stores them in Postgres so the WhatsApp menu and dashboard reflect the restaurant's real catalog.
+
+All endpoints are tenant-scoped.
+
+**Order pull + status reporting:**
 
 | Method | Path | Purpose |
 |--------|------|---------|
 | `GET` | `/comanda/orders/pending` | Pull orders in `PENDING_CONFIRMATION` / `ORDER_RECEIVED`. |
 | `GET` | `/comanda/orders/:id` | One full order (customer + items + history). |
 | `PATCH` | `/comanda/orders/:id/status` | Update status with transition validation. |
+| `GET` | `/comanda/push-attempts` | List orders flagged ready for the local app to pull. |
+| `POST` | `/comanda/push-attempts/:id/retry` | Re-flag a failed attempt as `PENDING`. |
+
+**Catalog sync (local app → API):**
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| `POST` | `/comanda/sync/categories` | Bulk upsert categories (matched by `externalId`). |
+| `POST` | `/comanda/sync/products` | Bulk upsert products (matched by `externalId`); optional `categoryExternalId` link. |
+| `GET` | `/comanda/catalog` | Read the current synced catalog. |
 | `PATCH` | `/comanda/products/:id/availability` | Toggle product active/inactive. |
-| `GET` | `/comanda/catalog` | Catalog (active + inactive products). |
 
-### `/legacy/*` — connector configs & export audit
+Sync errors always return both `error` (human-readable) and `code` (stable):
+- `400 SYNC_INVALID_PAYLOAD` — missing `categories`/`products` array
+- `400 SYNC_REQUIRED_FIELD` — missing required field (`externalId`, `name`, `price`)
+- `400 SYNC_INVALID_FIELD` — wrong type
+- `409 SYNC_DISPLAY_CODE_CONFLICT` — explicit `displayCode` clashes with another product
 
-Bridge between our API and the tenant's local comanda DB (Firebird/MSSQL).
-
-**Configs (how to connect):**
-
-| Method | Path | Purpose |
-|--------|------|---------|
-| `POST` | `/legacy/configs` | Create/update connection (source, host, port, db, user, password, table/column mapping, `enabled`, `dryRun`). |
-| `GET` | `/legacy/configs` | List (password always hidden). |
-| `GET` | `/legacy/configs/:id/health` | Connect/ping test. Returns `latencyMs`. |
-| `PATCH` | `/legacy/configs/:id` | Update fields (`enabled`, `dryRun`, credentials). |
-
-**Export attempts (audit & retry):**
+### `/products/*` — read-only product detail
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `GET` | `/legacy/export-attempts` | List attempts for tenant. |
-| `GET` | `/legacy/export-attempts/:id` | Detail of one attempt. |
-| `POST` | `/legacy/export-attempts/:id/retry` | Manually re-enqueue a failed export. |
-
-**Safety:** default is `LEGACY_EXPORT_MODE=mock` (no DB writes). For real writes you need:
-- `LEGACY_EXPORT_MODE=live`
-- Config `enabled: true`
-- Config `dryRun: false`
-
-### `/products/*` — product mapping for legacy sync
-
-| Method | Path | Purpose |
-|--------|------|---------|
-| `GET` | `/products` | List products with mapping fields. |
+| `GET` | `/products` | List products (`externalId`, `externalSource`, `syncMetadata`). |
 | `GET` | `/products/:id` | One product. |
-| `PATCH` | `/products/:id/mapping` | Set `externalId` / `externalSource` (FIREBIRD, MSSQL, etc.). |
+| `PATCH` | `/products/:id/mapping` | Edit `externalId` / `externalSource` / `syncMetadata` ad-hoc (normally written by the sync endpoint). |
+
+> `externalSource` is now an informational label: `COMANDA` (set by sync), `MANUAL`, `UNKNOWN`. Old `FIREBIRD`/`MSSQL` values were removed.
 
 ### `/integrations/health` — read-only status
 
@@ -275,15 +272,12 @@ npm run dev:worker                      # worker with hot reload
 - Idempotent webhook ingestion pipeline (base for iFood / 99food / WhatsApp)
 - Twilio multi-tenant WhatsApp (inbound + outbound + per-tenant credentials)
 - WhatsApp conversational order flow (name → address → menu → order)
-- Comanda JSON integration with status transitions + history
-- Legacy Firebird/MSSQL connectors (mock / dry-run / live modes) with retry queue
-- Product mapping for external systems
+- Comanda JSON sync API — orders pulled from API, categories/products pushed to API
 - Tenant dashboard skeleton (overview, orders, billing, settings partial)
 
 **Pending UI** (no screens yet — test with curl/Postman)
 - `/whatsapp/accounts/*`
-- `/legacy/configs/*` and `/legacy/export-attempts/*`
-- Most `/comanda/*` (mapping page partial)
+- `/comanda/sync/*` and most `/comanda/*` (mapping page partial)
 
 **Blocked on external credentials**
 - **iFood**: 403 on OAuth — needs the merchant link / app authorization unblocked on the iFood portal.
@@ -297,6 +291,8 @@ npm run dev:worker                      # worker with hot reload
 |--------|-------------|
 | `87443ec` | **fix(whatsapp-accounts):** `PATCH` and `test-send` no longer return 500 when body is missing/`null`/malformed (now 400 with a clear `code`). PATCH rejects empty strings for required credentials. |
 | `4fa88e3` | **docs(readme):** project layout, frontend setup, worker explanation, curl examples for the WhatsApp account routes. |
+| `561fcc7` | **docs(readme):** reorder phases ascending; drop the Firebird/MSSQL direct-connect scope from the docs. |
+| `728f3cc` | **feat(comanda):** replace the Firebird/MSSQL connectors with a JSON sync API. Adds `Category` model, `POST /comanda/sync/{categories,products}`, deletes `legacy_connectors`/`legacy_integrations` modules, `node-firebird`/`mssql` deps, and the `LEGACY_*` env vars. Order accept now writes a `ClientPushAttempt` row instead of calling an outbound connector. |
 
 ---
 
@@ -325,12 +321,28 @@ curl -sS -X POST http://localhost:3000/whatsapp/accounts/ACCOUNT_ID/test-send \
 # Pull pending orders (comanda integration)
 curl -sS http://localhost:3000/comanda/orders/pending -H "x-api-key: $API_KEY"
 
-# Accept order (triggers legacy export)
+# Accept order (flags it ready to be pulled by the local app)
 curl -sS -X PATCH http://localhost:3000/comanda/orders/ORDER_ID/status \
   -H "content-type: application/json" \
   -H "x-api-key: $API_KEY" \
   -d '{"status":"ORDER_ACCEPTED"}'
 
-# List legacy export attempts (audit)
-curl -sS http://localhost:3000/legacy/export-attempts -H "x-api-key: $API_KEY"
+# List orders flagged ready for the local app to pull (audit)
+curl -sS http://localhost:3000/comanda/push-attempts -H "x-api-key: $API_KEY"
+
+# Push catalog from the local app: categories
+curl -sS -X POST http://localhost:3000/comanda/sync/categories \
+  -H "content-type: application/json" \
+  -H "x-api-key: $API_KEY" \
+  -d '{"categories":[
+    {"externalId":"cat-1","name":"Pizzas","active":true,"displayOrder":1}
+  ]}'
+
+# Push catalog from the local app: products
+curl -sS -X POST http://localhost:3000/comanda/sync/products \
+  -H "content-type: application/json" \
+  -H "x-api-key: $API_KEY" \
+  -d '{"products":[
+    {"externalId":"prod-101","categoryExternalId":"cat-1","name":"Margherita","price":"45.00","active":true}
+  ]}'
 ```
