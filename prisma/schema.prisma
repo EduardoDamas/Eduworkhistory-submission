@@ -45,28 +45,9 @@ enum WhatsAppConversationState {
 }
 
 enum ProductExternalSource {
-  FIREBIRD
-  MSSQL
+  COMANDA
   MANUAL
   UNKNOWN
-}
-
-enum LegacyConnectionSource {
-  FIREBIRD
-  MSSQL
-}
-
-enum LegacyExportSource {
-  FIREBIRD
-  MSSQL
-  MOCK
-}
-
-enum LegacyExportAttemptStatus {
-  PENDING
-  SUCCESS
-  FAILED
-  RETRYING
 }
 
 enum ClientPushAttemptStatus {
@@ -110,11 +91,10 @@ model Tenant {
   orderStatusHistory    OrderStatusHistory[]
   whatsAppMessages      WhatsAppMessage[]
   products              Product[]
+  categories            Category[]
   whatsAppConversations WhatsAppConversation[]
   whatsAppAccounts      WhatsAppAccount[]
   comandaIntegrationLogs ComandaIntegrationLog[]
-  legacyConnectionConfigs LegacyConnectionConfig[]
-  legacyExportAttempts LegacyExportAttempt[]
   clientPushAttempts    ClientPushAttempt[]
   tenantUsers           TenantUser[]
   clientMappingConfig   ClientMappingConfig?
@@ -176,7 +156,6 @@ model Order {
   customer       Customer?            @relation(fields: [customerId], references: [id], onDelete: SetNull)
   items          OrderItem[]
   statusHistory  OrderStatusHistory[]
-  legacyExportAttempts LegacyExportAttempt[]
   clientPushAttempts ClientPushAttempt[]
 
   @@unique([tenantId, source, externalOrderId])
@@ -256,11 +235,33 @@ model WhatsAppMessage {
   @@map("whatsapp_messages")
 }
 
+model Category {
+  id          String   @id @default(uuid())
+  tenantId    String   @map("tenant_id")
+  externalId  String?  @map("external_id")
+  name        String
+  active      Boolean  @default(true)
+  displayOrder Int?    @map("display_order")
+  syncMetadata Json?   @map("sync_metadata")
+  lastSyncedAt DateTime? @map("last_synced_at")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  tenant   Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  products Product[]
+
+  @@unique([tenantId, externalId])
+  @@index([tenantId])
+  @@map("categories")
+}
+
 model Product {
   id          String   @id @default(uuid())
   tenantId    String   @map("tenant_id")
+  categoryId  String?  @map("category_id")
   displayCode String   @map("display_code")
   name        String
+  description String?
   price       Decimal  @db.Decimal(12, 2)
   active      Boolean  @default(true)
   externalId     String?               @map("external_id")
@@ -270,10 +271,13 @@ model Product {
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
-  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant   Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  category Category? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
 
   @@unique([tenantId, displayCode])
+  @@unique([tenantId, externalId])
   @@index([tenantId])
+  @@index([categoryId])
   @@map("products")
 }
 
@@ -312,50 +316,6 @@ model ComandaIntegrationLog {
   @@index([tenantId, createdAt])
   @@index([tenantId, action])
   @@map("comanda_integration_logs")
-}
-
-model LegacyConnectionConfig {
-  id           String                 @id @default(uuid())
-  tenantId     String                 @map("tenant_id")
-  source       LegacyConnectionSource
-  host         String
-  port         Int
-  databaseName String                 @map("database_name")
-  username     String
-  password     String
-  options      Json                   @default("{}")
-  enabled      Boolean                @default(false)
-  dryRun       Boolean                @default(true) @map("dry_run")
-  createdAt    DateTime               @default(now()) @map("created_at")
-  updatedAt    DateTime               @updatedAt @map("updated_at")
-
-  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-
-  @@unique([tenantId, source])
-  @@index([tenantId, enabled])
-  @@map("legacy_connection_configs")
-}
-
-model LegacyExportAttempt {
-  id               String                    @id @default(uuid())
-  tenantId         String                    @map("tenant_id")
-  orderId          String                    @map("order_id")
-  source           LegacyExportSource
-  idempotencyKey   String                    @map("idempotency_key")
-  payload          Json                      @default("{}")
-  status           LegacyExportAttemptStatus @default(PENDING)
-  attemptCount     Int                       @default(0) @map("attempt_count")
-  lastError        String?                   @map("last_error")
-  providerResponse Json?                     @map("provider_response")
-  createdAt        DateTime                  @default(now()) @map("created_at")
-  updatedAt        DateTime                  @updatedAt @map("updated_at")
-
-  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  order  Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
-
-  @@unique([tenantId, orderId, source])
-  @@index([tenantId, status, updatedAt])
-  @@map("legacy_export_attempts")
 }
 
 model ClientPushAttempt {

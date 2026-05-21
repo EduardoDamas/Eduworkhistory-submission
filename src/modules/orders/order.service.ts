@@ -3,7 +3,7 @@ import { customerRepository } from "../customers/customer.repository.js";
 import { orderRepository, type CreateOrderRow } from "./order.repository.js";
 import { logger } from "../../lib/logger.js";
 import { sendWhatsAppText } from "../whatsapp/outbound.service.js";
-import { legacyIntegrationService } from "../legacy_integrations/legacy-integration.service.js";
+import { comandaRepository } from "../comanda/comanda.repository.js";
 
 export type CreateOrderItemInput = {
   name: string;
@@ -95,11 +95,11 @@ export const orderService = {
 
     if (result.changed && result.order.status === "ORDER_ACCEPTED") {
       try {
-        await legacyIntegrationService.exportOrder(result.order.id, tenantId);
+        await comandaRepository.markOrderReadyForPush(tenantId, result.order.id);
       } catch (err) {
         logger.error(
           { err, tenantId, orderId: result.order.id },
-          "legacy_export_after_order_accept_failed",
+          "mark_order_ready_for_push_failed",
         );
       }
     }

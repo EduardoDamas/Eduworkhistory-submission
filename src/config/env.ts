@@ -30,11 +30,6 @@ export const env = {
   WHATSAPP_SEND_MODE: process.env.WHATSAPP_SEND_MODE ?? "mock",
   WHATSAPP_GRAPH_API_VERSION: process.env.WHATSAPP_GRAPH_API_VERSION ?? "v20.0",
   WHATSAPP_REQUIRE_SIGNATURE: process.env.WHATSAPP_REQUIRE_SIGNATURE === "true",
-  LEGACY_EXPORT_MODE: process.env.LEGACY_EXPORT_MODE ?? "mock",
-  LEGACY_EXPORT_RETRY_ATTEMPTS: Number(process.env.LEGACY_EXPORT_RETRY_ATTEMPTS ?? 5),
-  LEGACY_EXPORT_RETRY_BACKOFF_MS: Number(process.env.LEGACY_EXPORT_RETRY_BACKOFF_MS ?? 3000),
-  /** DB connect / request timeout for legacy connectors (ms). */
-  LEGACY_DB_TIMEOUT_MS: Number(process.env.LEGACY_DB_TIMEOUT_MS ?? 15000),
   MARKETPLACE_TEST_MODE: bool("MARKETPLACE_TEST_MODE", true),
 
   IFOOD_ENABLED: bool("IFOOD_ENABLED", false),

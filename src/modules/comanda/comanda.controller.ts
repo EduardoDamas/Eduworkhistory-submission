@@ -2,6 +2,7 @@ import type { Request, Response } from "express";
 import { logger } from "../../lib/logger.js";
 import { getTenant } from "../auth/tenant-context.js";
 import { comandaService } from "./comanda.service.js";
+import { comandaSyncService } from "./sync.service.js";
 
 export const comandaController = {
   async listPendingOrders(_req: Request, res: Response): Promise<void> {
@@ -142,4 +143,45 @@ export const comandaController = {
       res.status(500).json({ error: "Failed to retry push" });
     }
   },
+
+  async syncCategories(req: Request, res: Response): Promise<void> {
+    try {
+      const { id: tenantId } = getTenant();
+      const result = await comandaSyncService.syncCategories(tenantId, req.body);
+      res.status(200).json({ upserted: result.length, items: result });
+    } catch (err) {
+      handleSyncError(err, res, "comanda_sync_categories_failed");
+    }
+  },
+
+  async syncProducts(req: Request, res: Response): Promise<void> {
+    try {
+      const { id: tenantId } = getTenant();
+      const result = await comandaSyncService.syncProducts(tenantId, req.body);
+      res.status(200).json({ upserted: result.length, items: result });
+    } catch (err) {
+      handleSyncError(err, res, "comanda_sync_products_failed");
+    }
+  },
 };
+
+function handleSyncError(err: unknown, res: Response, logMsg: string): void {
+  const msg = err instanceof Error ? err.message : "";
+  if (
+    msg.startsWith("SYNC_INVALID_PAYLOAD") ||
+    msg.startsWith("SYNC_INVALID_ITEM") ||
+    msg.startsWith("SYNC_INVALID_FIELD") ||
+    msg.startsWith("SYNC_REQUIRED_FIELD")
+  ) {
+    const [code, detail] = msg.split(": ");
+    res.status(400).json({ error: detail ?? code, code });
+    return;
+  }
+  if (msg.startsWith("SYNC_DISPLAY_CODE_CONFLICT")) {
+    const [code, detail] = msg.split(": ");
+    res.status(409).json({ error: detail ?? code, code });
+    return;
+  }
+  logger.error({ err }, logMsg);
+  res.status(500).json({ error: "Sync failed" });
+}

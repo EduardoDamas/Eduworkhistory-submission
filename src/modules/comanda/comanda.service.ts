@@ -2,7 +2,6 @@ import type { OrderStatus } from "@prisma/client";
 import type { ComandaPendingOrderView } from "./comanda.types.js";
 import { COMANDA_ALLOWED_TARGET_STATUSES } from "./comanda.types.js";
 import { comandaRepository } from "./comanda.repository.js";
-import { legacyIntegrationService } from "../legacy_integrations/legacy-integration.service.js";
 
 export const comandaService = {
   async listPendingOrders(tenantId: string): Promise<ComandaPendingOrderView[]> {
@@ -75,11 +74,7 @@ export const comandaService = {
         status: "SUCCESS",
       });
       if (result.changed && result.order.status === "ORDER_ACCEPTED") {
-        try {
-          await legacyIntegrationService.exportOrder(result.order.id, tenantId);
-        } catch {
-          // Export errors are logged by legacy service and must not block accepted status.
-        }
+        await comandaRepository.markOrderReadyForPush(tenantId, result.order.id);
       }
       return result;
     } catch (err) {
@@ -154,7 +149,7 @@ export const comandaService = {
     const attempt = await comandaRepository.findClientPushAttempt(tenantId, attemptId);
     if (!attempt) throw new Error("PUSH_ATTEMPT_NOT_FOUND");
     if (attempt.status !== "FAILED") throw new Error("PUSH_ATTEMPT_NOT_RETRYABLE");
-    await legacyIntegrationService.exportOrder(attempt.orderId, tenantId);
+    await comandaRepository.markOrderReadyForPush(tenantId, attempt.orderId);
     return { queued: true };
   },
 };

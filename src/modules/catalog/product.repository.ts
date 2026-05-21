@@ -62,7 +62,7 @@ export const productRepository = {
     productId: string,
     data: {
       externalId?: string | null;
-      externalSource?: "FIREBIRD" | "MSSQL" | "MANUAL" | "UNKNOWN";
+      externalSource?: "COMANDA" | "MANUAL" | "UNKNOWN";
       syncMetadata?: Prisma.InputJsonValue | null;
     },
   ) {

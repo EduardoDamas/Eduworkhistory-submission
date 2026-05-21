@@ -6,12 +6,13 @@ Core capabilities:
 
 - Idempotent inbound webhook pipeline (`/webhooks/whatsapp`, `/webhooks/ifood`, `/webhooks/99food`)
 - WhatsApp conversation → catalog → order flow via Twilio (tenant-scoped credentials)
-- JSON API for the **local comanda app** to **poll new orders** and **sync products, categories and customers**
+- **Sync API** for the local comanda app:
+  - **Orders are pulled** from this API (`GET /comanda/orders/pending`) and status reported back
+  - **Categories and products are pushed** by the local app (`POST /comanda/sync/{categories,products}`) so the API can drive the WhatsApp menu
 - Operator order-lifecycle transitions (accept, ready, delivering, delivered, cancelled) with history
-- Async order-push pipeline with retry queue (no direct connection to the customer's local database)
 - Next.js dashboard for tenants (under `frontend/`)
 
-> The local comanda system runs on each restaurant's own machine (Firebird DB on disk). **The API never reaches that database directly.** The local app pulls orders and reports status via the JSON endpoints described in *Comanda integration* below.
+> The local comanda system runs on each restaurant's own machine (Firebird DB on disk). **The API never reaches that database directly** — and cannot, because it's not network-reachable. All integration is JSON sync: the local app calls the API to push catalog data and pull orders.
 
 ## Prerequisites
 
@@ -128,13 +129,12 @@ docker compose up -d postgres redis
 
 ## Worker process
 
-`src/worker.ts` is a BullMQ consumer — it does **not** expose HTTP. It subscribes to three queues, all backed by Redis:
+`src/worker.ts` is a BullMQ consumer — it does **not** expose HTTP. It subscribes to two queues, both backed by Redis:
 
 | Queue | Purpose |
 |-------|---------|
 | `default` | Generic background jobs (used by the Phase 1 order smoke job). |
 | `inbound-events` | Asynchronous processing of webhooks ingested by `POST /webhooks/*` (WhatsApp/Twilio, iFood, 99food). For WhatsApp it also runs the conversation/order flow. |
-| `legacy-export` | Records and retries order-push attempts so the local comanda app can pick them up. **No direct DB connection.** |
 
 ### `npm run dev:worker` vs. the Docker `worker` container
 
@@ -346,15 +346,14 @@ Error responses include both a human-readable `error` and a stable machine-reada
 
 ---
 
-## Phase 6 — Comanda integration (JSON API, polled by the local app)
+## Phase 6 — Comanda integration (JSON sync API)
 
-The local comanda system runs on each restaurant's own machine, with a local Firebird database on disk. The API **never** connects to those databases — it can't reach them and shouldn't. Instead, the integration is a JSON contract:
+The local comanda system runs on each restaurant's own machine, with a local Firebird database on disk. **The API never connects to that database directly** — it isn't reachable from the API host. The integration is purely JSON, in two directions:
 
-1. The **API** receives orders (from WhatsApp/iFood/99food).
-2. The **local comanda app polls** this API on a schedule to pull new orders and sync catalog/customer data.
-3. The local app **reports status changes back** to the API via the same endpoints.
+1. **Orders flow from API → local app** — the API receives orders (WhatsApp, iFood, 99food), stores them in Postgres, and exposes them on `/comanda/orders/*`. The local app **polls** these endpoints and inserts the rows into its own tables. The local app also **reports status changes back** to the API.
+2. **Catalog flows from local app → API** — the local app **pushes** categories and products to `/comanda/sync/*`. The API stores them in Postgres so the WhatsApp menu and dashboard always reflect the restaurant's real catalog.
 
-All requests use `x-api-key`; every query/update is tenant-scoped and cross-tenant access is blocked.
+All requests use `x-api-key`; every query/update is tenant-scoped.
 
 ### Order polling and status reporting
 
@@ -363,22 +362,79 @@ All requests use `x-api-key`; every query/update is tenant-scoped and cross-tena
 | `GET` | `/comanda/orders/pending` | Poll new orders in `PENDING_CONFIRMATION` / `ORDER_RECEIVED`. |
 | `GET` | `/comanda/orders/:id` | Fetch one full order (customer, items, history). |
 | `PATCH` | `/comanda/orders/:id/status` | Report a status transition (validated + history written). |
-| `GET` | `/comanda/push-attempts` | List async push attempts (see Phase 8). |
-| `POST` | `/comanda/push-attempts/:id/retry` | Manually re-enqueue a failed push. |
+| `GET` | `/comanda/push-attempts` | List orders flagged ready for the local app to pull. |
+| `POST` | `/comanda/push-attempts/:id/retry` | Re-flag an order so the local app picks it up again. |
 
-### Catalog and availability sync
-
-The local comanda app can also keep the API's catalog in sync with the restaurant's local data:
+### Catalog sync (local app → API)
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `GET` | `/comanda/catalog` | Pull the catalog (active + inactive products), with `externalId` / `externalSource` / `syncMetadata`. |
+| `POST` | `/comanda/sync/categories` | Bulk upsert categories (by `externalId`). |
+| `POST` | `/comanda/sync/products` | Bulk upsert products (by `externalId`), optionally linked to a category. |
+| `GET` | `/comanda/catalog` | Read the current synced catalog. |
 | `PATCH` | `/comanda/products/:id/availability` | Toggle `product.active` from the local side. |
-| `GET` | `/products` | List products with mapping fields. |
-| `GET` | `/products/:id` | Get one product with mapping fields. |
-| `PATCH` | `/products/:id/mapping` | Store mapping to the local system (`externalId`, `externalSource`, `syncMetadata`). |
 | `GET` | `/customers` | List customers known by the platform. |
-| `POST` | `/customers` | Upsert a customer (used during WhatsApp onboarding and from the local app). |
+| `POST` | `/customers` | Upsert a customer (also used during WhatsApp onboarding). |
+
+#### Sync payloads
+
+Send arrays under the matching key. Keys not present on an item leave the column untouched on the existing row. Items are matched by `(tenant_id, externalId)`.
+
+```bash
+# Categories
+curl -sS -X POST http://localhost:3000/comanda/sync/categories \
+  -H "content-type: application/json" \
+  -H "x-api-key: API_KEY" \
+  -d '{
+    "categories": [
+      { "externalId": "cat-1", "name": "Pizzas",  "active": true, "displayOrder": 1 },
+      { "externalId": "cat-2", "name": "Bebidas", "active": true, "displayOrder": 2 }
+    ]
+  }'
+
+# Products (categoryExternalId is optional and matches an already-synced category)
+curl -sS -X POST http://localhost:3000/comanda/sync/products \
+  -H "content-type: application/json" \
+  -H "x-api-key: API_KEY" \
+  -d '{
+    "products": [
+      {
+        "externalId": "prod-101",
+        "categoryExternalId": "cat-1",
+        "name": "Pizza Margherita",
+        "description": "Molho, mussarela, manjericão",
+        "price": "45.00",
+        "active": true
+      },
+      {
+        "externalId": "prod-102",
+        "categoryExternalId": "cat-2",
+        "name": "Coca-Cola 2L",
+        "price": 12,
+        "active": true
+      }
+    ]
+  }'
+```
+
+Response:
+
+```json
+{
+  "upserted": 2,
+  "items": [
+    { "externalId": "prod-101", "id": "uuid", "created": true,  "categoryId": "uuid" },
+    { "externalId": "prod-102", "id": "uuid", "created": false, "categoryId": "uuid" }
+  ]
+}
+```
+
+Error responses always include a stable `code` and a human-readable `error`:
+
+- `400 SYNC_INVALID_PAYLOAD` — body did not have the expected `categories`/`products` array
+- `400 SYNC_REQUIRED_FIELD` — a required field (`externalId`, `name`, `price`) is missing
+- `400 SYNC_INVALID_FIELD` — a field has the wrong type
+- `409 SYNC_DISPLAY_CODE_CONFLICT` — the requested `displayCode` is already used by another product
 
 ### Allowed status transitions
 
@@ -426,93 +482,23 @@ curl -sS http://localhost:3000/comanda/catalog -H "x-api-key: API_KEY"
 
 ---
 
-## Phase 7 — Product mapping for external systems
+## Phase 7 — Order push tracking
 
-To let the local comanda app reconcile catalog items, each product carries optional mapping fields:
-
-- `externalId` — the product's id in the local system
-- `externalSource` — origin tag (`FIREBIRD`, `MSSQL`, `MANUAL`, `UNKNOWN`)
-- `lastSyncedAt`
-- `syncMetadata` — free-form JSON (e.g. legacy table/category ids)
-
-The `externalSource` values are **labels only**, not connection drivers — the API does not open Firebird or MSSQL connections (see the note at the top of the README).
-
-### Mapping endpoint (`x-api-key`)
-
-```bash
-curl -sS -X PATCH http://localhost:3000/products/PRODUCT_ID/mapping \
-  -H "content-type: application/json" \
-  -H "x-api-key: API_KEY" \
-  -d '{
-    "externalId":"123",
-    "externalSource":"FIREBIRD",
-    "syncMetadata":{"legacyTable":"PRODUTOS","legacyCategoryId":"10"}
-  }'
-```
-
-### Order payload available to the local app
-
-When the local app pulls an order, items already include the mapping fields when set:
-
-```json
-{
-  "orderId": "...",
-  "tenantId": "...",
-  "source": "WHATSAPP",
-  "status": "ORDER_ACCEPTED",
-  "customer": {
-    "id": "...",
-    "name": "...",
-    "phone": "...",
-    "address": "..."
-  },
-  "items": [
-    {
-      "productId": "...",
-      "externalId": "...",
-      "externalSource": "FIREBIRD",
-      "name": "...",
-      "quantity": 1,
-      "unitPrice": 55.8
-    }
-  ],
-  "total": 114.6,
-  "createdAt": "...",
-  "metadata": {}
-}
-```
-
----
-
-## Phase 8 — Async order push with retry queue
-
-When an order transitions to `ORDER_ACCEPTED`, the API records a **push attempt** so the local comanda app can pick it up reliably. The API still does not connect to any local DB — it only stores the normalized order payload, exposes it via `/comanda/orders/*`, and tracks delivery state.
+When an order transitions to `ORDER_ACCEPTED` (via `/orders/:id/accept` or `/comanda/orders/:id/status`), the API flags it as **ready to be pulled** by writing/updating a row in `client_push_attempts`. The local app uses `/comanda/orders/pending` plus `/comanda/push-attempts` to know what to pick up next.
 
 ### Attempt lifecycle
 
 - **Unique key**: `(tenant_id, order_id)` — duplicate accepts don't create duplicate attempts.
-- **States**: `PENDING` → `IN_FLIGHT` → `SUCCESS` / `FAILED` (with backoff).
-- A `SUCCESS` attempt is final and won't be retried.
-- `FAILED` attempts can be retried automatically (worker) or manually.
+- **States**: `PENDING` → `SUCCESS` / `FAILED`. The local app can mark an order as done by reporting status changes through `/comanda/orders/:id/status`.
 
 ### Endpoints (`x-api-key`)
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `GET` | `/comanda/push-attempts` | List push attempts for the tenant. |
-| `POST` | `/comanda/push-attempts/:id/retry` | Manually re-enqueue a failed attempt. |
+| `GET` | `/comanda/push-attempts` | List orders flagged as ready for the local app. |
+| `POST` | `/comanda/push-attempts/:id/retry` | Re-flag a failed attempt as `PENDING` so the local app picks it up again. |
 
-### Retry settings
-
-- `LEGACY_EXPORT_RETRY_ATTEMPTS` (default `5`)
-- `LEGACY_EXPORT_RETRY_BACKOFF_MS` (default `3000`)
-
-### Queue and worker
-
-- Queue: `legacy-export` (BullMQ).
-- Worker source: `src/modules/legacy_connectors/legacy-export.worker.ts`.
-- Triggered on `ORDER_ACCEPTED` from `/orders/:id/accept` and `/comanda/orders/:id/status`.
-- Failures **do not** block the status transition; they are logged and retried per the env settings above.
+There is **no outbound worker** that calls the local app — this is pull-only by design.
 
 ---
 
@@ -520,5 +506,5 @@ When an order transitions to `ORDER_ACCEPTED`, the API records a **push attempt*
 
 - **Tenancy**: `x-api-key` resolves a `Tenant` row; `tenant_id` is injected via `AsyncLocalStorage` and enforced in repositories/services.
 - **Inbound pipeline**: webhooks persist `inbound_events` and enqueue `inbound-events` jobs; workers set `PROCESSED` / `FAILED`. For `WHATSAPP`, the worker also runs the conversation/order flow.
-- **Queues**: BullMQ — `default` (Phase 1 smoke), `inbound-events` (ingestion), `legacy-export` (async order push attempts).
-- **No direct DB connection to customer systems**: the local comanda DB (Firebird, on each customer's machine) is not network-reachable from the API; integration is JSON polling + status reporting.
+- **Queues**: BullMQ — `default` (Phase 1 smoke) and `inbound-events` (ingestion).
+- **No direct DB connection to customer systems**: the local comanda DB (Firebird, on each customer's machine) is not network-reachable from the API. Integration is two-way JSON sync: orders are pulled from the API; categories and products are pushed to the API.

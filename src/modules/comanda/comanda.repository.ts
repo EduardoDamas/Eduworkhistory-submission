@@ -117,4 +117,20 @@ export const comandaRepository = {
       where: { tenantId, id },
     });
   },
+
+  async markOrderReadyForPush(tenantId: string, orderId: string) {
+    return prisma.clientPushAttempt.upsert({
+      where: { tenantId_orderId: { tenantId, orderId } },
+      create: {
+        tenantId,
+        orderId,
+        status: "PENDING",
+        attemptCount: 0,
+      },
+      update: {
+        status: "PENDING",
+        lastError: null,
+      },
+    });
+  },
 };

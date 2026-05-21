@@ -13,7 +13,6 @@ import { createCatalogRoutes } from "./modules/catalog/catalog.routes.js";
 import { createWhatsAppAccountRoutes } from "./modules/whatsapp_accounts/whatsapp-account.routes.js";
 import { createComandaRoutes } from "./modules/comanda/comanda.routes.js";
 import { createProductRoutes } from "./modules/products/product.routes.js";
-import { createLegacyRoutes } from "./modules/legacy_connectors/legacy.routes.js";
 import { createIntegrationRoutes } from "./modules/integrations/integrations.routes.js";
 import { logger } from "./lib/logger.js";
 
@@ -43,7 +42,6 @@ export function createApp(): Application {
   app.use("/products", tenantAuth, createProductRoutes());
   app.use("/whatsapp/accounts", tenantAuth, createWhatsAppAccountRoutes());
   app.use("/comanda", tenantAuth, createComandaRoutes());
-  app.use("/legacy", tenantAuth, createLegacyRoutes());
   app.use("/integrations", tenantAuth, createIntegrationRoutes());
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {

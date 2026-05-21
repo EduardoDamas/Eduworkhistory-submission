@@ -12,5 +12,7 @@ export function createComandaRoutes(): Router {
   r.get("/catalog", (req, res) => void comandaController.listCatalog(req, res));
   r.get("/push-attempts", (req, res) => void comandaController.listPushAttempts(req, res));
   r.post("/push-attempts/:id/retry", (req, res) => void comandaController.retryPushAttempt(req, res));
+  r.post("/sync/categories", (req, res) => void comandaController.syncCategories(req, res));
+  r.post("/sync/products", (req, res) => void comandaController.syncProducts(req, res));
   return r;
 }
